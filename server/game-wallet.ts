@@ -9,7 +9,10 @@ import { LEVEL_REWARD_VALUES,gameLevel } from "../shared/game-wallet";
 const hash=(token:string)=>createHash('sha256').update(token).digest('hex');
 export async function authenticatedGuest(req:Request,walletPool=pool):Promise<string|null>{
  const token=req.get('authorization')?.match(/^Bearer ([A-Za-z0-9_-]{40,128})$/)?.[1];if(!token)return null;
- const result=await walletPool.query('SELECT id FROM online_guest_sessions WHERE token_hash=$1 AND expires_at>now()',[hash(token)]);return result.rows[0]?.id??null;
+ const tokenHash=hash(token);
+ const guest=await walletPool.query('SELECT id FROM online_guest_sessions WHERE token_hash=$1 AND expires_at>now()',[tokenHash]);
+ if(guest.rows[0]?.id)return guest.rows[0].id;
+ try{const linked=await walletPool.query('SELECT player_id FROM player_auth_sessions WHERE token_hash=$1 AND expires_at>now()',[tokenHash]);return linked.rows[0]?.player_id??null;}catch(error){if(error&&typeof error==='object'&&'code'in error&&(error as {code?:unknown}).code==='42P01')return null;throw error;}
 }
 export function walletTransaction(handler:RequestHandler<Record<string,string>>,transactionDatabase=db):RequestHandler<Record<string,string>>{return async(req,res,next)=>{
  if(!res.locals.unifiedPlayerId)return handler(req,res,next);

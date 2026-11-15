@@ -8,6 +8,7 @@ import {getStoreOffer} from "../constants/store-economy";
 import {gameLevel} from "../shared/game-wallet";
 import { randomBytes } from "node:crypto";
 import {registerGameWallet,walletTransaction,authenticatedGuest} from "./game-wallet";
+import { registerGoogleAuth } from "./google-auth";
 import { registerPlayerNameRoute } from "./player-name-store";
 import type { Express } from "express";
 import { createServer, type Server } from "node:http";
@@ -375,6 +376,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
   const httpServer = createServer(app);
   await registerOnlineMultiplayer(app, httpServer);
   registerGameWallet(app);
+  registerGoogleAuth(app,pool);
   registerReleaseRoutes(app,pool);
   registerPrivacyRoutes(app,{database:coinDatabase,authenticate:authenticatedGuest});
   registerSeason2027(app,{database:coinDatabase,authenticate:authenticatedGuest,enabled:()=>process.env.SEASON_2027_ENABLED!=='false'});
