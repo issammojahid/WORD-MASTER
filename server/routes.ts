@@ -377,7 +377,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
   await registerOnlineMultiplayer(app, httpServer);
   registerGameWallet(app);
   registerGoogleAuth(app,pool);
-  registerReleaseRoutes(app,pool);
+  registerReleaseRoutes(app,pool,{transactions:coinDatabase,authenticate:authenticatedGuest});
   registerPrivacyRoutes(app,{database:coinDatabase,authenticate:authenticatedGuest});
   registerSeason2027(app,{database:coinDatabase,authenticate:authenticatedGuest,enabled:()=>process.env.SEASON_2027_ENABLED!=='false'});
   registerRewardedAds(app,{database:coinDatabase,authenticate:authenticatedGuest,verify:createAdmobVerifier({adUnit:process.env.ADMOB_SSV_AD_UNIT??"",rewardItem:process.env.ADMOB_SSV_REWARD_ITEM??"",rewardAmount:process.env.ADMOB_SSV_REWARD_AMOUNT??""}),config:{enabled:process.env.REWARDED_ADS_ENABLED==="true"&&!!process.env.ADMOB_SSV_AD_UNIT&&!!process.env.ADMOB_SSV_REWARD_ITEM&&!!process.env.ADMOB_SSV_REWARD_AMOUNT,recoveryDailyLimit:6}});

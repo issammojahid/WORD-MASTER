@@ -273,6 +273,9 @@ function registerSeason2027(app2, deps) {
   });
 }
 
+// server/release-routes.ts
+import cron from "node-cron";
+
 // shared/cosmetics.ts
 var AVATAR_CATALOG = [
   { id: "student", price: 0, colors: ["#17AFC1", "#83E5DE", "#075D70"] },
@@ -346,20 +349,276 @@ function getStoreOffer(id2) {
   return { ...offer, purchaseReady: offer.price === legacy.price };
 }
 
+// shared/weekly-leaderboard.ts
+var WEEKLY_LEADERBOARD_SEASON_START = "2026-11-16";
+var WEEKLY_COIN_TIERS = [
+  { from: 1, to: 1, coins: 5e3 },
+  { from: 2, to: 2, coins: 3e3 },
+  { from: 3, to: 3, coins: 2e3 },
+  { from: 4, to: 10, coins: 1e3 },
+  { from: 11, to: 50, coins: 500 },
+  { from: 51, to: 100, coins: 200 }
+];
+var WEEKLY_PRIZE_SLOTS = [
+  { championSkin: "champion", championName: "\u0628\u0637\u0644 \u0627\u0644\u062D\u0631\u0648\u0641", silverName: "\u0625\u0637\u0627\u0631 \u0627\u0644\u0648\u0635\u064A\u0641 \xB7 \u0627\u0644\u0623\u0633\u0628\u0648\u0639 1", bronzeName: "\u0625\u0637\u0627\u0631 \u0627\u0644\u0645\u0631\u0643\u0632 \u0627\u0644\u062B\u0627\u0644\u062B \xB7 \u0627\u0644\u0623\u0633\u0628\u0648\u0639 1", silverColors: ["#33C5A1", "#B6F3E2", "#12634F"], bronzeColors: ["#E88D5B", "#FFD2A8", "#8B3E26"] },
+  { championSkin: "kaftan", championName: "\u0623\u0645\u064A\u0631 \u0627\u0644\u0623\u0637\u0644\u0633", silverName: "\u0625\u0637\u0627\u0631 \u0627\u0644\u0648\u0635\u064A\u0641 \xB7 \u0627\u0644\u0623\u0633\u0628\u0648\u0639 2", bronzeName: "\u0625\u0637\u0627\u0631 \u0627\u0644\u0645\u0631\u0643\u0632 \u0627\u0644\u062B\u0627\u0644\u062B \xB7 \u0627\u0644\u0623\u0633\u0628\u0648\u0639 2", silverColors: ["#427AA8", "#A9D9F0", "#1D3858"], bronzeColors: ["#8B6BEE", "#D7C9FF", "#4C32A0"] },
+  { championSkin: "fassi", championName: "\u062D\u0643\u064A\u0645 \u0641\u0627\u0633", silverName: "\u0625\u0637\u0627\u0631 \u0627\u0644\u0648\u0635\u064A\u0641 \xB7 \u0627\u0644\u0623\u0633\u0628\u0648\u0639 3", bronzeName: "\u0625\u0637\u0627\u0631 \u0627\u0644\u0645\u0631\u0643\u0632 \u0627\u0644\u062B\u0627\u0644\u062B \xB7 \u0627\u0644\u0623\u0633\u0628\u0648\u0639 3", silverColors: ["#D8A332", "#FFE6A5", "#805B14"], bronzeColors: ["#33A9A0", "#B3EEE4", "#1D5A54"] },
+  { championSkin: "sahrawi", championName: "\u0641\u0627\u0631\u0633 \u0627\u0644\u0635\u062D\u0631\u0627\u0621", silverName: "\u0625\u0637\u0627\u0631 \u0627\u0644\u0648\u0635\u064A\u0641 \xB7 \u0627\u0644\u0623\u0633\u0628\u0648\u0639 4", bronzeName: "\u0625\u0637\u0627\u0631 \u0627\u0644\u0645\u0631\u0643\u0632 \u0627\u0644\u062B\u0627\u0644\u062B \xB7 \u0627\u0644\u0623\u0633\u0628\u0648\u0639 4", silverColors: ["#8B6BEE", "#D7C9FF", "#4C32A0"], bronzeColors: ["#D8A332", "#FFE6A5", "#805B14"] },
+  { championSkin: "hacker", championName: "\u0633\u0627\u062D\u0631 \u0627\u0644\u0643\u0644\u0645\u0627\u062A", silverName: "\u0625\u0637\u0627\u0631 \u0627\u0644\u0648\u0635\u064A\u0641 \xB7 \u0627\u0644\u0623\u0633\u0628\u0648\u0639 5", bronzeName: "\u0625\u0637\u0627\u0631 \u0627\u0644\u0645\u0631\u0643\u0632 \u0627\u0644\u062B\u0627\u0644\u062B \xB7 \u0627\u0644\u0623\u0633\u0628\u0648\u0639 5", silverColors: ["#33A9A0", "#B3EEE4", "#1D5A54"], bronzeColors: ["#427AA8", "#A9D9F0", "#1D3858"] },
+  { championSkin: "superhero", championName: "\u062D\u0627\u0645\u064A \u0627\u0644\u0644\u063A\u0629", silverName: "\u0625\u0637\u0627\u0631 \u0627\u0644\u0648\u0635\u064A\u0641 \xB7 \u0627\u0644\u0623\u0633\u0628\u0648\u0639 6", bronzeName: "\u0625\u0637\u0627\u0631 \u0627\u0644\u0645\u0631\u0643\u0632 \u0627\u0644\u062B\u0627\u0644\u062B \xB7 \u0627\u0644\u0623\u0633\u0628\u0648\u0639 6", silverColors: ["#E88D5B", "#FFD2A8", "#8B3E26"], bronzeColors: ["#33C5A1", "#B6F3E2", "#12634F"] },
+  { championSkin: "legend", championName: "\u0623\u0633\u0637\u0648\u0631\u0629 \u0627\u0644\u0645\u063A\u0631\u0628", silverName: "\u0625\u0637\u0627\u0631 \u0627\u0644\u0648\u0635\u064A\u0641 \xB7 \u0627\u0644\u0623\u0633\u0628\u0648\u0639 7", bronzeName: "\u0625\u0637\u0627\u0631 \u0627\u0644\u0645\u0631\u0643\u0632 \u0627\u0644\u062B\u0627\u0644\u062B \xB7 \u0627\u0644\u0623\u0633\u0628\u0648\u0639 7", silverColors: ["#D8A332", "#FFE6A5", "#805B14"], bronzeColors: ["#8B6BEE", "#D7C9FF", "#4C32A0"] },
+  { championSkin: "elite", championName: "\u0646\u062E\u0628\u0629 \u0627\u0644\u062D\u0631\u0648\u0641", silverName: "\u0625\u0637\u0627\u0631 \u0627\u0644\u0648\u0635\u064A\u0641 \xB7 \u0627\u0644\u0623\u0633\u0628\u0648\u0639 8", bronzeName: "\u0625\u0637\u0627\u0631 \u0627\u0644\u0645\u0631\u0643\u0632 \u0627\u0644\u062B\u0627\u0644\u062B \xB7 \u0627\u0644\u0623\u0633\u0628\u0648\u0639 8", silverColors: ["#427AA8", "#A9D9F0", "#1D3858"], bronzeColors: ["#E88D5B", "#FFD2A8", "#8B3E26"] }
+];
+function weeklyPrizeSlot(weekStart) {
+  const start = Date.parse(`${WEEKLY_LEADERBOARD_SEASON_START}T00:00:00Z`);
+  const week = Date.parse(`${weekStart}T00:00:00Z`);
+  const index2 = Math.floor((week - start) / (7 * 24 * 60 * 60 * 1e3));
+  return (index2 % WEEKLY_PRIZE_SLOTS.length + WEEKLY_PRIZE_SLOTS.length) % WEEKLY_PRIZE_SLOTS.length;
+}
+function weeklyCosmeticPrize(rank, slot) {
+  const prize = WEEKLY_PRIZE_SLOTS[slot];
+  if (rank === 1) return { kind: "skin", id: prize.championSkin, name: prize.championName };
+  if (rank === 2) return { kind: "frame", id: `weekly_silver_${slot + 1}`, name: prize.silverName };
+  if (rank === 3) return { kind: "frame", id: `weekly_bronze_${slot + 1}`, name: prize.bronzeName };
+  return null;
+}
+
 // server/release-routes.ts
-function registerReleaseRoutes(app2, database2) {
+var weeklyCoinCase = `CASE ${WEEKLY_COIN_TIERS.map((tier) => `WHEN rank BETWEEN ${tier.from} AND ${tier.to} THEN ${tier.coins}`).join(" ")} ELSE 0 END`;
+function localDate(now) {
+  const parts = new Intl.DateTimeFormat("en-CA", {
+    timeZone: "Africa/Casablanca",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit"
+  }).formatToParts(now);
+  return `${parts.find((part) => part.type === "year").value}-${parts.find((part) => part.type === "month").value}-${parts.find((part) => part.type === "day").value}`;
+}
+function addDays(date, days) {
+  const value = /* @__PURE__ */ new Date(`${date}T00:00:00.000Z`);
+  value.setUTCDate(value.getUTCDate() + days);
+  return value.toISOString().slice(0, 10);
+}
+function mondayFor(date) {
+  const value = /* @__PURE__ */ new Date(`${date}T00:00:00.000Z`);
+  const day2 = value.getUTCDay();
+  value.setUTCDate(value.getUTCDate() - (day2 + 6) % 7);
+  return value.toISOString().slice(0, 10);
+}
+function weeklyWeekStart(now) {
+  const current = mondayFor(localDate(now));
+  return current < WEEKLY_LEADERBOARD_SEASON_START ? WEEKLY_LEADERBOARD_SEASON_START : current;
+}
+function casablancaMidnightUtc(date) {
+  const [year, month, day2] = date.split("-").map(Number);
+  const target = Date.UTC(year, month - 1, day2);
+  let result = target;
+  const format = new Intl.DateTimeFormat("en-CA", {
+    timeZone: "Africa/Casablanca",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+    hourCycle: "h23"
+  });
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    const parts = format.formatToParts(new Date(result));
+    const value = (key) => Number(parts.find((part) => part.type === key).value);
+    const observed = Date.UTC(value("year"), value("month") - 1, value("day"), value("hour"), value("minute"), value("second"));
+    result += target - observed;
+  }
+  return new Date(result);
+}
+async function settleWeek(transactions, weekStart) {
+  const weekEnd = addDays(weekStart, 7);
+  const start = casablancaMidnightUtc(weekStart).toISOString();
+  const end = casablancaMidnightUtc(weekEnd).toISOString();
+  const slot = weeklyPrizeSlot(weekStart);
+  const championSkin = WEEKLY_PRIZE_SLOTS[slot].championSkin;
+  await transactions.transaction(async (tx) => {
+    await tx.query("SELECT pg_advisory_xact_lock(hashtext($1))", [`weekly-leaderboard:${weekStart}`]);
+    const exists = await tx.query("SELECT week_start FROM weekly_leaderboard_periods WHERE week_start=$1::date", [weekStart]);
+    if (exists.rows.length) return;
+    await tx.query("INSERT INTO weekly_leaderboard_periods(week_start,week_end) VALUES($1::date,$2::date)", [weekStart, weekEnd]);
+    await tx.query(`
+      WITH totals AS (
+        SELECT p.player_id, SUM(p.score)::integer AS score,
+               COUNT(*) FILTER (WHERE p.final_rank=1)::integer AS wins
+          FROM online_matches m
+          JOIN online_match_participants p ON p.match_id=m.id
+          JOIN player_profiles profile ON profile.id=p.player_id
+         WHERE m.mode='random' AND m.status='completed' AND m.completed_at IS NOT NULL
+           AND m.completed_at >= timezone('UTC',$2::timestamptz)
+           AND m.completed_at < timezone('UTC',$3::timestamptz)
+           AND p.abandoned=false
+         GROUP BY p.player_id
+      ), ranked AS (
+        SELECT player_id, score, wins,
+               row_number() OVER (ORDER BY score DESC,wins DESC,player_id ASC)::integer AS rank
+          FROM totals
+      ), winners AS (
+        SELECT *, ${weeklyCoinCase} AS coins
+          FROM ranked WHERE rank<=100
+      )
+      INSERT INTO weekly_leaderboard_rewards(week_start,player_id,rank,score,wins,coins,item_kind,item_id)
+      SELECT $1::date, player_id, rank, score, wins, coins,
+             CASE WHEN rank=1 THEN 'skin' WHEN rank IN (2,3) THEN 'frame' ELSE NULL END,
+             CASE WHEN rank=1 THEN $4::text
+                  WHEN rank=2 THEN 'weekly_silver_' || $5::text
+                  WHEN rank=3 THEN 'weekly_bronze_' || $5::text
+                  ELSE NULL END
+        FROM winners
+      ON CONFLICT (week_start,player_id) DO NOTHING
+    `, [weekStart, start, end, championSkin, slot + 1]);
+  });
+}
+async function settleClosedWeeklyLeaderboard(transactions, now = /* @__PURE__ */ new Date()) {
+  const currentWeek = mondayFor(localDate(now));
+  let weekStart = WEEKLY_LEADERBOARD_SEASON_START;
+  while (weekStart < currentWeek) {
+    await settleWeek(transactions, weekStart);
+    weekStart = addDays(weekStart, 7);
+  }
+}
+function rewardDetails(row) {
+  const itemId = typeof row.item_id === "string" ? row.item_id : null;
+  const rank = Number(row.rank);
+  const slot = weeklyPrizeSlot(String(row.week_start).slice(0, 10));
+  const cosmetic = weeklyCosmeticPrize(rank, slot);
+  return {
+    weekStart: String(row.week_start).slice(0, 10),
+    rank,
+    score: Number(row.score),
+    wins: Number(row.wins),
+    coins: Number(row.coins),
+    itemKind: typeof row.item_kind === "string" ? row.item_kind : null,
+    itemId,
+    itemName: cosmetic?.name ?? null,
+    claimed: row.claimed_at !== null && row.claimed_at !== void 0
+  };
+}
+function registerReleaseRoutes(app2, database2, dependencies) {
   app2.get("/api/store/catalog", (_req, res) => res.json({ version: "economy-2027-v1", items: [...AVATAR_CATALOG, ...COSMETIC_CATALOG].map((item) => ({ id: item.id, ...getStoreOffer(item.id) })) }));
   app2.get("/api/leaderboard", async (req, res) => {
     try {
       const country = req.query.country;
       if (country !== void 0 && (typeof country !== "string" || !/^([A-Z]{2})$/.test(country))) return res.status(400).json({ error: "invalid_country" });
-      const limit = 50;
-      const result = await database2.query(`SELECT row_number() OVER(ORDER BY total_score DESC,wins DESC,id ASC)::int AS rank,name,country,total_score AS score,wins,equipped_skin AS "skinId" FROM player_profiles WHERE ($1::text IS NULL OR country=$1) ORDER BY total_score DESC,wins DESC,id ASC LIMIT $2`, [country ?? null, limit]);
+      const period = req.query.period === "weekly" ? "weekly" : "all-time";
+      if (period === "weekly") {
+        const weekStart = weeklyWeekStart(/* @__PURE__ */ new Date());
+        const weekEnd = addDays(weekStart, 7);
+        const start = casablancaMidnightUtc(weekStart).toISOString();
+        const end = casablancaMidnightUtc(weekEnd).toISOString();
+        const result2 = await database2.query(`
+          WITH totals AS (
+            SELECT p.player_id, SUM(p.score)::integer AS score,
+                   COUNT(*) FILTER (WHERE p.final_rank=1)::integer AS wins
+              FROM online_matches m
+              JOIN online_match_participants p ON p.match_id=m.id
+              JOIN player_profiles profile ON profile.id=p.player_id
+             WHERE m.mode='random' AND m.status='completed' AND m.completed_at IS NOT NULL
+               AND m.completed_at >= timezone('UTC',$1::timestamptz)
+               AND m.completed_at < timezone('UTC',$2::timestamptz)
+               AND p.abandoned=false AND ($3::text IS NULL OR profile.country=$3)
+             GROUP BY p.player_id
+          ), ranked AS (
+            SELECT profile.name, profile.country, totals.score, totals.wins, profile.equipped_skin AS "skinId",
+                   row_number() OVER (ORDER BY totals.score DESC,totals.wins DESC,totals.player_id ASC)::integer AS rank
+              FROM totals JOIN player_profiles profile ON profile.id=totals.player_id
+          )
+          SELECT rank,name,country,score,wins,"skinId",
+                 ${weeklyCoinCase} AS "rewardCoins",
+                 CASE WHEN rank=1 THEN $4::text WHEN rank=2 THEN 'weekly_silver_' || $5::text
+                      WHEN rank=3 THEN 'weekly_bronze_' || $5::text ELSE NULL END AS "rewardItemId"
+            FROM ranked WHERE rank<=100 ORDER BY rank
+        `, [start, end, country ?? null, WEEKLY_PRIZE_SLOTS[weeklyPrizeSlot(weekStart)].championSkin, weeklyPrizeSlot(weekStart) + 1]);
+        return res.json({
+          period,
+          entries: result2.rows,
+          weekStart,
+          weekEnd,
+          endsAt: casablancaMidnightUtc(weekEnd).toISOString(),
+          coinTiers: WEEKLY_COIN_TIERS,
+          updatedAt: (/* @__PURE__ */ new Date()).toISOString()
+        });
+      }
+      const result = await database2.query(
+        `SELECT row_number() OVER(ORDER BY total_score DESC,wins DESC,id ASC)::int AS rank,name,country,total_score AS score,wins,equipped_skin AS "skinId" FROM player_profiles WHERE ($1::text IS NULL OR country=$1) ORDER BY total_score DESC,wins DESC,id ASC LIMIT 50`,
+        [country ?? null]
+      );
       return res.json({ entries: result.rows, updatedAt: (/* @__PURE__ */ new Date()).toISOString() });
     } catch {
       return res.status(503).json({ error: "leaderboard_unavailable" });
     }
   });
+  app2.get("/api/leaderboard/weekly/reward", async (req, res) => {
+    try {
+      if (!dependencies) return res.status(503).json({ error: "weekly_reward_unavailable" });
+      const playerId = await dependencies.authenticate(req);
+      if (!playerId) return res.status(401).json({ error: "unauthorized" });
+      const result = await database2.query(
+        "SELECT week_start,rank,score,wins,coins,item_kind,item_id,claimed_at FROM weekly_leaderboard_rewards WHERE player_id=$1 AND claimed_at IS NULL ORDER BY week_start DESC LIMIT 1",
+        [playerId]
+      );
+      return res.json({ reward: result.rows[0] ? rewardDetails(result.rows[0]) : null });
+    } catch {
+      return res.status(503).json({ error: "weekly_reward_unavailable" });
+    }
+  });
+  app2.post("/api/leaderboard/weekly/reward/:weekStart/claim", async (req, res) => {
+    if (!dependencies) return res.status(503).json({ error: "weekly_reward_unavailable" });
+    const playerId = await dependencies.authenticate(req).catch(() => null);
+    if (!playerId) return res.status(401).json({ error: "unauthorized" });
+    const weekStart = req.params.weekStart;
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(weekStart)) return res.status(400).json({ error: "invalid_week" });
+    try {
+      const result = await dependencies.transactions.transaction(async (tx) => {
+        const row = (await tx.query(
+          "SELECT week_start,rank,score,wins,coins,item_kind,item_id,claimed_at FROM weekly_leaderboard_rewards WHERE week_start=$1::date AND player_id=$2 FOR UPDATE",
+          [weekStart, playerId]
+        )).rows[0];
+        if (!row) throw new Error("reward_not_found");
+        if (row.claimed_at) return { ...rewardDetails(row), coinsBalance: await readGameCoins(tx, playerId), alreadyClaimed: true };
+        const reward = rewardDetails(row);
+        const coinsBalance = await changeGameCoins(tx, playerId, reward.coins);
+        if (reward.itemId) {
+          const profile = (await tx.query("SELECT owned_skins,owned_cosmetics FROM player_profiles WHERE id=$1 FOR UPDATE", [playerId])).rows[0];
+          if (!profile) throw new Error("player_missing");
+          if (reward.itemKind === "skin") {
+            const owned = Array.isArray(profile.owned_skins) ? profile.owned_skins.filter((item) => typeof item === "string") : [];
+            if (!owned.includes(reward.itemId)) owned.push(reward.itemId);
+            await tx.query("UPDATE player_profiles SET owned_skins=$2::jsonb,updated_at=now() WHERE id=$1", [playerId, JSON.stringify(owned)]);
+          } else if (reward.itemKind === "frame") {
+            const inventory = profile.owned_cosmetics && typeof profile.owned_cosmetics === "object" ? profile.owned_cosmetics : {};
+            const frames = Array.isArray(inventory.frame) ? inventory.frame.filter((item) => typeof item === "string") : ["basic_frame"];
+            if (!frames.includes(reward.itemId)) frames.push(reward.itemId);
+            await tx.query("UPDATE player_profiles SET owned_cosmetics=jsonb_set(COALESCE(owned_cosmetics,'{}'::jsonb),'{frame}',$2::jsonb,true),updated_at=now() WHERE id=$1", [playerId, JSON.stringify(frames)]);
+          }
+        }
+        if (await isUnifiedWallet(tx, playerId)) {
+          await tx.query(
+            "INSERT INTO game_wallet_operations(player_id,operation_id,kind,amount,result) VALUES($1,$2,'weekly_leaderboard_reward',$3,$4::jsonb)",
+            [playerId, `weekly_reward:${weekStart}`, reward.coins, JSON.stringify({ coins: coinsBalance, rank: reward.rank, itemId: reward.itemId })]
+          );
+        }
+        await tx.query("UPDATE weekly_leaderboard_rewards SET claimed_at=now() WHERE week_start=$1::date AND player_id=$2", [weekStart, playerId]);
+        return { ...reward, coinsBalance, alreadyClaimed: false };
+      });
+      return res.json({ reward: result });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : "";
+      if (message === "reward_not_found") return res.status(404).json({ error: message });
+      return res.status(503).json({ error: "weekly_reward_unavailable" });
+    }
+  });
+  if (dependencies) {
+    cron.schedule("5 0 * * 1", () => {
+      void settleClosedWeeklyLeaderboard(dependencies.transactions).catch((error) => console.error("[weekly-leaderboard] settlement failed", error));
+    }, { timezone: "Africa/Casablanca" });
+    void settleClosedWeeklyLeaderboard(dependencies.transactions).catch((error) => console.error("[weekly-leaderboard] startup settlement check failed", error));
+  }
 }
 
 // server/rewarded-ads.ts
@@ -1790,7 +2049,7 @@ var WORD_CATEGORIES = [
 
 // server/routes.ts
 import { eq as eq5, and as and4, desc as desc3, asc, ilike as ilike2, sql as sql6 } from "drizzle-orm";
-import cron from "node-cron";
+import cron2 from "node-cron";
 
 // server/notifications.ts
 import { eq, and, isNotNull, sql as sql3 } from "drizzle-orm";
@@ -4831,7 +5090,7 @@ async function registerRoutes(app2) {
   await registerOnlineMultiplayer(app2, httpServer);
   registerGameWallet(app2);
   registerGoogleAuth(app2, pool);
-  registerReleaseRoutes(app2, pool);
+  registerReleaseRoutes(app2, pool, { transactions: coinDatabase, authenticate: authenticatedGuest });
   registerPrivacyRoutes(app2, { database: coinDatabase, authenticate: authenticatedGuest });
   registerSeason2027(app2, { database: coinDatabase, authenticate: authenticatedGuest, enabled: () => process.env.SEASON_2027_ENABLED !== "false" });
   registerRewardedAds(app2, { database: coinDatabase, authenticate: authenticatedGuest, verify: createAdmobVerifier({ adUnit: process.env.ADMOB_SSV_AD_UNIT ?? "", rewardItem: process.env.ADMOB_SSV_REWARD_ITEM ?? "", rewardAmount: process.env.ADMOB_SSV_REWARD_AMOUNT ?? "" }), config: { enabled: process.env.REWARDED_ADS_ENABLED === "true" && !!process.env.ADMOB_SSV_AD_UNIT && !!process.env.ADMOB_SSV_REWARD_ITEM && !!process.env.ADMOB_SSV_REWARD_AMOUNT, recoveryDailyLimit: 6 } });
@@ -6310,19 +6569,19 @@ async function registerRoutes(app2) {
       res.status(500).json({ error: "server_error" });
     }
   });
-  cron.schedule("0 9 * * *", () => {
+  cron2.schedule("0 9 * * *", () => {
     console.log("[cron] Running daily task reminders (9:00 AM)");
     sendDailyTaskReminders().catch(console.error);
   });
-  cron.schedule("0 20 * * *", () => {
+  cron2.schedule("0 20 * * *", () => {
     console.log("[cron] Running streak reset warnings (8:00 PM)");
     sendStreakResetWarnings().catch(console.error);
   });
-  cron.schedule("5 0 * * 1", () => {
+  cron2.schedule("5 0 * * 1", () => {
     console.log("[cron] Clan war weekly payout (Monday 00:05)");
     handleClanWarWeeklyEnd().catch(console.error);
   });
-  cron.schedule("55 23 * * *", async () => {
+  cron2.schedule("55 23 * * *", async () => {
     try {
       const tomorrow = /* @__PURE__ */ new Date();
       tomorrow.setDate(tomorrow.getDate() + 1);
