@@ -3589,11 +3589,18 @@ var READY_TIMEOUT_MS = 3e4;
 var RECONNECT_GRACE_MS = 3e4;
 var COUNTDOWN_SECONDS = 3;
 var RESULT_DISPLAY_MS = 4e3;
+var SOLO_BOT_FALLBACK_MS = 15e3;
 var MAX_SOCKET_PAYLOAD_BYTES = 16 * 1024;
 var displayNameSchema = z4.string().trim().min(1).max(24);
 var roomSettingsSchema = friendRoomSettingsSchema;
 var matchIdSchema = z4.string().uuid();
 var matchEventSchema = z4.object({ matchId: matchIdSchema }).strict();
+var powerCardSchema = z4.enum(["freeze", "time", "hint"]);
+var usePowerSchema = z4.object({
+  matchId: matchIdSchema,
+  card: powerCardSchema,
+  category: z4.enum(GAME_CATEGORIES).optional()
+}).strict();
 var submitSchema = z4.object({
   matchId: matchIdSchema,
   answers: z4.record(z4.string().max(80))
@@ -3611,6 +3618,7 @@ var roomsByCode = /* @__PURE__ */ new Map();
 var socketByPlayer = /* @__PURE__ */ new Map();
 var socketsByPlayer = /* @__PURE__ */ new Map();
 var rateBuckets2 = /* @__PURE__ */ new Map();
+var BOT_NAMES = ["\u0641\u0627\u0631\u0633 \u0627\u0644\u0643\u0644\u0645\u0627\u062A", "\u0633\u0631\u0627\u062C", "\u0646\u062F\u064A\u0645", "\u0632\u0627\u0647\u0631", "\u0644\u064A\u0644\u0649"];
 var emptySettings = {
   maxPlayers: 2,
   rounds: 5,
@@ -3646,7 +3654,7 @@ function safeDisplayName(value) {
 function getPlayer(match, playerId) {
   return match.players.find((player) => player.id === playerId);
 }
-function snapshot(match) {
+function snapshot(match, viewerId) {
   return {
     matchId: match.id,
     mode: match.mode,
@@ -3654,15 +3662,17 @@ function snapshot(match) {
     roomCode: match.roomCode,
     hostId: match.hostId,
     settings: match.settings,
+    botPractice: match.botPractice,
     queueMode: match.mode === "random" ? match.settings.matchmakingMode ?? "solo" : void 0,
     round: match.round,
     totalRounds: match.settings.rounds,
     letter: match.letter,
-    deadline: match.deadline,
+    deadline: viewerId ? match.playerDeadlines.get(viewerId) ?? match.deadline : match.deadline,
     teams: roomTeamScores(match.players, match.settings.teamMode),
     messages: match.messages,
     players: match.players.map((player) => ({
       id: player.id,
+      isBot: player.isBot ?? false,
       teamId: player.teamId ?? null,
       name: player.name,
       ready: player.ready,
@@ -3672,6 +3682,25 @@ function snapshot(match) {
       score: player.score
     }))
   };
+}
+function emitToPlayer(io, playerId, event, payload) {
+  for (const socketId of socketsByPlayer.get(playerId) ?? []) io.to(socketId).emit(event, payload);
+}
+function rescheduleRoundFinish(io, match) {
+  if (match.timer) clearTimeout(match.timer);
+  match.timer = setTimeout(() => {
+    void finishRound(io, match);
+  }, Math.max(0, match.deadline - Date.now()));
+}
+function makeBotAnswers(letter) {
+  const answers = {};
+  for (const category of GAME_CATEGORIES) {
+    const wordCategory = CATEGORY_MAP[category];
+    if (!wordCategory) continue;
+    const words = getWordsForLetter(wordCategory, letter);
+    if (words.length > 0) answers[category] = words[randomBytes6(4).readUInt32BE(0) % words.length];
+  }
+  return answers;
 }
 function emitRoomUpdate(io, match) {
   if (match.mode === "private" && match.phase === "waiting") {
@@ -3689,6 +3718,7 @@ function clearMatchTimers(match) {
   if (match.countdownTimer) clearInterval(match.countdownTimer);
   if (match.resultsTimer) clearTimeout(match.resultsTimer);
   if (match.cleanupTimer) clearTimeout(match.cleanupTimer);
+  if (match.botAnswerTimer) clearTimeout(match.botAnswerTimer);
   for (const player of match.players) {
     if (player.disconnectTimer) clearTimeout(player.disconnectTimer);
     player.disconnectTimer = null;
@@ -3698,6 +3728,7 @@ function clearMatchTimers(match) {
   match.countdownTimer = null;
   match.resultsTimer = null;
   match.cleanupTimer = null;
+  match.botAnswerTimer = null;
 }
 function notifyPublicQueues(io) {
   for (const mode of PUBLIC_QUEUE_MODES) {
@@ -3751,6 +3782,9 @@ function makeMatch(mode, host, settings) {
     round: 0,
     letter: "",
     deadline: 0,
+    playerDeadlines: /* @__PURE__ */ new Map(),
+    frozenUntil: /* @__PURE__ */ new Map(),
+    roundPowerUses: /* @__PURE__ */ new Map(),
     answers: /* @__PURE__ */ new Map(),
     roundResults: [],
     timer: null,
@@ -3759,7 +3793,9 @@ function makeMatch(mode, host, settings) {
     resultsTimer: null,
     cleanupTimer: null,
     startedAt: 0,
-    finalResults: null
+    finalResults: null,
+    botPractice: false,
+    botAnswerTimer: null
   };
   matchesById.set(match.id, match);
   activeMatchByPlayer.set(host.id, match);
@@ -3772,6 +3808,7 @@ function attachPlayer(io, match, player, socket) {
   socketByPlayer.set(player.id, socket.id);
 }
 async function persistMatchStart(match) {
+  if (match.botPractice) return;
   if (match.players.some((p) => !p.socketId || p.abandoned)) throw Error("players_not_ready");
   if (match.mode === "random" && isEntryFee(match.settings.entryFee)) {
     await reserveCoinEntry(coinDatabase, match);
@@ -3808,6 +3845,9 @@ async function persistAndPayMatch(match, forfeitedPlayerId) {
       abandoned: player.abandoned
     };
   }).sort((a, b) => a.rank - b.rank || b.score - a.score);
+  if (match.botPractice) {
+    return results.map((result) => ({ ...result, coinsAwarded: 0, walletBalance: 0 }));
+  }
   if (match.mode === "random" && isEntryFee(match.settings.entryFee)) {
     const payments = await settleCoinEntry(coinDatabase, match, { rounds: match.roundResults, final: results, forfeitedPlayerId: forfeitedPlayerId ?? null });
     return results.map((result) => ({ ...result, coinsAwarded: payments.get(result.playerId)?.amount ?? 0, walletBalance: payments.get(result.playerId)?.balance ?? 0 }));
@@ -3935,19 +3975,43 @@ async function persistAndPayMatch(match, forfeitedPlayerId) {
 function beginRound(io, match) {
   if (match.phase === "finished" || match.phase === "settling") return;
   match.phase = "playing";
-  for (const player of match.players) setSocialPlayerInGame(player.id, true);
+  for (const player of match.players) if (!player.isBot) setSocialPlayerInGame(player.id, true);
   match.round += 1;
   match.letter = getRandomLetter();
   match.answers.clear();
+  match.playerDeadlines.clear();
+  match.frozenUntil.clear();
+  match.roundPowerUses.clear();
   match.deadline = Date.now() + match.settings.secondsPerRound * 1e3;
-  match.timer = setTimeout(() => {
-    void finishRound(io, match);
-  }, match.settings.secondsPerRound * 1e3);
+  for (const player of match.players) match.playerDeadlines.set(player.id, match.deadline);
+  rescheduleRoundFinish(io, match);
   io.to(match.id).emit("match:round", {
     ...snapshot(match),
     deadline: match.deadline,
     categories: GAME_CATEGORIES
   });
+  const bots = match.players.filter((player) => player.isBot);
+  if (bots.length > 0) {
+    const delay = 4e3 + randomBytes6(4).readUInt32BE(0) % 12e3;
+    const answerBots = () => {
+      match.botAnswerTimer = null;
+      if (match.phase !== "playing") return;
+      const nextUnfreeze = Math.max(0, ...bots.map((bot) => match.frozenUntil.get(bot.id) ?? 0));
+      if (nextUnfreeze > Date.now()) {
+        match.botAnswerTimer = setTimeout(answerBots, nextUnfreeze - Date.now());
+        return;
+      }
+      for (const bot of bots) {
+        if (match.answers.has(bot.id)) continue;
+        match.answers.set(bot.id, makeBotAnswers(match.letter));
+        io.to(match.id).emit("match:player-submitted", { playerId: bot.id });
+      }
+      if (match.players.filter((player) => !player.abandoned).every((player) => match.answers.has(player.id))) {
+        void finishRound(io, match);
+      }
+    };
+    match.botAnswerTimer = setTimeout(answerBots, delay);
+  }
 }
 async function finishMatch(io, match, forfeitedPlayerId) {
   if (match.phase === "settling" || match.phase === "finished") return;
@@ -3956,10 +4020,10 @@ async function finishMatch(io, match, forfeitedPlayerId) {
   try {
     const finalPlayers = await persistAndPayMatch(match, forfeitedPlayerId);
     match.phase = "finished";
-    for (const player of match.players) setSocialPlayerInGame(player.id, false);
+    for (const player of match.players) if (!player.isBot) setSocialPlayerInGame(player.id, false);
     match.finalResults = finalPlayers;
     releaseMatchPlayers(match);
-    for (const player of match.players) finishedMatchByPlayer.set(player.id, match);
+    for (const player of match.players) if (!player.isBot) finishedMatchByPlayer.set(player.id, match);
     const publicPlayers = finalPlayers.map(({ walletBalance: _walletBalance, ...player }) => player);
     io.to(match.id).emit("match:finished", {
       matchId: match.id,
@@ -4062,7 +4126,7 @@ function beginCountdown(io, match) {
     void (async () => {
       try {
         await persistMatchStart(match);
-        for (const player of match.players) {
+        for (const player of match.players.filter((candidate) => !candidate.isBot)) {
           try {
             const [wallet] = await db.select({ coins: onlineGuestWallets.coins }).from(onlineGuestWallets).where(eq4(onlineGuestWallets.playerId, player.id)).limit(1);
             for (const sid of socketsByPlayer.get(player.id) ?? []) io.to(sid).emit("match:balance", { balance: await readGameCoins(pool, player.id) });
@@ -4295,9 +4359,16 @@ async function registerOnlineMultiplayer(app2, httpServer) {
         player.disconnectTimer = null;
         attachPlayer(io, existingMatch, player, socket);
         socket.emit("match:restored", {
-          ...snapshot(existingMatch),
+          ...snapshot(existingMatch, playerId),
           roundResults: existingMatch.roundResults.at(-1) ?? null
         });
+        if (existingMatch.phase === "playing") {
+          socket.emit("match:power-state", {
+            matchId: existingMatch.id,
+            deadline: existingMatch.playerDeadlines.get(playerId) ?? existingMatch.deadline,
+            frozenUntil: existingMatch.frozenUntil.get(playerId) ?? 0
+          });
+        }
         if (existingMatch.phase === "finished" && existingMatch.finalResults) {
           const publicPlayers = existingMatch.finalResults.map(({ walletBalance: _walletBalance, ...result }) => result);
           socket.emit("match:finished", {
@@ -4337,6 +4408,7 @@ async function registerOnlineMultiplayer(app2, httpServer) {
       if (!eventAllowed("match:find", 5, 6e4)) return;
       const requested = payload == null ? "solo" : payload && typeof payload === "object" ? payload.mode : void 0;
       const entryFee = payload && typeof payload === "object" ? payload.entryFee ?? 0 : 0;
+      const supportsBotPractice = payload !== null && typeof payload === "object" && payload.supportsBotPractice === true;
       if (!isPublicQueueMode(requested) || !isQueueFee(entryFee)) {
         emitError(socket, "invalid_payload");
         return;
@@ -4371,10 +4443,42 @@ async function registerOnlineMultiplayer(app2, httpServer) {
         if (!entry.player.socketId || !io.sockets.sockets.get(entry.player.socketId)?.connected) removeFromQueue(queuedId);
       }
       const currentEntry = { player: makePlayer(playerId, socket.data.displayName ?? "", socket.id), queuedAt: Date.now(), timeout: setTimeout(() => {
+        const stillWaiting = waitingQueue.has(playerId);
+        if (!stillWaiting) return;
+        if (!supportsBotPractice) {
+          removeFromQueue(playerId);
+          for (const sid of socketsByPlayer.get(playerId) ?? []) io.to(sid).emit("match:queue-timeout");
+          notifyPublicQueues(io);
+          return;
+        }
+        const human = waitingQueue.entriesFor(requested, entryFee).find(([id2]) => id2 === playerId)?.[1]?.player;
         removeFromQueue(playerId);
-        for (const sid of socketsByPlayer.get(playerId) ?? []) io.to(sid).emit("match:queue-timeout");
+        const liveSocket = io.sockets.sockets.get(socket.id);
+        if (!human || !liveSocket?.connected || activeMatchByPlayer.has(playerId)) {
+          notifyPublicQueues(io);
+          return;
+        }
+        const settings2 = { ...emptySettings, maxPlayers: publicQueueSize(requested), teamMode: requested === "team" ? "duo" : "solo", matchmakingMode: requested, entryFee: 0 };
+        const match2 = makeMatch("random", human, settings2);
+        match2.botPractice = true;
+        const nameOffset = randomBytes6(4).readUInt32BE(0) % BOT_NAMES.length;
+        for (let index2 = 0; index2 < settings2.maxPlayers - 1; index2++) {
+          const bot = makePlayer(`bot:${randomUUID2()}`, BOT_NAMES[(nameOffset + index2) % BOT_NAMES.length], "");
+          bot.socketId = null;
+          bot.isBot = true;
+          bot.ready = true;
+          match2.players.push(bot);
+        }
+        activeMatchByPlayer.set(playerId, match2);
+        for (const [id2, teamId] of roomTeamAssignment(match2.players, settings2.teamMode)) {
+          const player = match2.players.find((candidate) => candidate.id === id2);
+          if (player) player.teamId = teamId;
+        }
+        liveSocket.join(match2.id);
+        beginCountdown(io, match2);
+        io.to(match2.id).emit("match:found", snapshot(match2));
         notifyPublicQueues(io);
-      }, 12e4) };
+      }, supportsBotPractice ? SOLO_BOT_FALLBACK_MS : 12e4) };
       const result = waitingQueue.enqueue(playerId, currentEntry, requested, entryFee);
       if (result.status !== "matched") {
         notifyPublicQueues(io);
@@ -4594,6 +4698,9 @@ async function registerOnlineMultiplayer(app2, httpServer) {
       match.round = 0;
       match.letter = "";
       match.deadline = 0;
+      match.playerDeadlines.clear();
+      match.frozenUntil.clear();
+      match.roundPowerUses.clear();
       match.answers.clear();
       match.roundResults = [];
       match.messages = [];
@@ -4626,9 +4733,14 @@ async function registerOnlineMultiplayer(app2, httpServer) {
         emitError(socket, "match_not_playing");
         return;
       }
-      if (Date.now() >= match.deadline) {
+      const personalDeadline = match.playerDeadlines.get(playerId) ?? match.deadline;
+      if (Date.now() >= personalDeadline) {
         void finishRound(io, match);
         emitError(socket, "round_expired");
+        return;
+      }
+      if ((match.frozenUntil.get(playerId) ?? 0) > Date.now()) {
+        emitError(socket, "player_frozen");
         return;
       }
       if (match.answers.has(playerId)) {
@@ -4645,6 +4757,69 @@ async function registerOnlineMultiplayer(app2, httpServer) {
       if (match.players.every((player) => match.answers.has(player.id))) {
         void finishRound(io, match);
       }
+    });
+    socket.on("match:use-power", (payload) => {
+      if (!eventAllowed("match:use-power", 8, 6e4)) return;
+      const data = parsePayload(usePowerSchema, payload);
+      if (!data) return;
+      const match = matchesById.get(data.matchId);
+      const player = match && getPlayer(match, playerId);
+      const reject = (error) => emitToPlayer(io, playerId, "match:power-feedback", { ok: false, card: data.card, error });
+      if (!match || match.phase !== "playing" || !player || player.abandoned) return reject("match_not_playing");
+      if (match.answers.has(playerId) || Date.now() >= (match.playerDeadlines.get(playerId) ?? match.deadline)) return reject("round_expired");
+      if ((match.frozenUntil.get(playerId) ?? 0) > Date.now()) return reject("player_frozen");
+      const used = match.roundPowerUses.get(playerId) ?? /* @__PURE__ */ new Set();
+      if (used.has(data.card)) return reject("power_already_used");
+      let targets = [];
+      let hint;
+      if (data.card === "freeze") {
+        targets = match.players.filter((candidate) => {
+          if (candidate.id === playerId || candidate.abandoned || match.answers.has(candidate.id)) return false;
+          return match.settings.teamMode !== "duo" || !player.teamId || !candidate.teamId || candidate.teamId !== player.teamId;
+        });
+        if (!targets.length) return reject("no_power_target");
+      }
+      if (data.card === "hint") {
+        const candidates = data.category ? [data.category] : GAME_CATEGORIES;
+        for (const category of candidates) {
+          const wordCategory = CATEGORY_MAP[category];
+          if (!wordCategory) continue;
+          const words = getWordsForLetter(wordCategory, match.letter);
+          if (words.length) {
+            hint = { category, answer: words[randomBytes6(4).readUInt32BE(0) % words.length] };
+            break;
+          }
+        }
+        if (!hint) return reject("hint_unavailable");
+      }
+      used.add(data.card);
+      match.roundPowerUses.set(playerId, used);
+      io.to(match.id).emit("match:power-used", { matchId: match.id, playerId, card: data.card });
+      if (data.card === "time") {
+        const deadline = (match.playerDeadlines.get(playerId) ?? match.deadline) + 1e4;
+        match.playerDeadlines.set(playerId, deadline);
+        match.deadline = Math.max(match.deadline, deadline);
+        rescheduleRoundFinish(io, match);
+        emitToPlayer(io, playerId, "match:power-effect", { matchId: match.id, card: "time", deadline });
+        return emitToPlayer(io, playerId, "match:power-feedback", { ok: true, card: data.card, seconds: 10 });
+      }
+      if (data.card === "freeze") {
+        const durationMs = 5e3;
+        const effects = targets.map((target) => {
+          const now = Date.now();
+          const frozenUntil = Math.max(now, match.frozenUntil.get(target.id) ?? 0) + durationMs;
+          const deadline = (match.playerDeadlines.get(target.id) ?? match.deadline) + durationMs;
+          match.frozenUntil.set(target.id, frozenUntil);
+          match.playerDeadlines.set(target.id, deadline);
+          emitToPlayer(io, target.id, "match:power-effect", { matchId: match.id, card: "freeze", frozenUntil, deadline, by: playerId });
+          return target.name;
+        });
+        match.deadline = Math.max(match.deadline, ...targets.map((target) => match.playerDeadlines.get(target.id) ?? match.deadline));
+        rescheduleRoundFinish(io, match);
+        return emitToPlayer(io, playerId, "match:power-feedback", { ok: true, card: data.card, targets: effects.length });
+      }
+      emitToPlayer(io, playerId, "match:power-effect", { matchId: match.id, card: "hint", ...hint });
+      emitToPlayer(io, playerId, "match:power-feedback", { ok: true, card: data.card });
     });
     socket.on("match:forfeit", (payload) => {
       if (!eventAllowed("match:forfeit", 3, 6e4)) return;

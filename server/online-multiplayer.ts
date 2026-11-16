@@ -57,6 +57,12 @@ const displayNameSchema = z.string().trim().min(1).max(24);
 const roomSettingsSchema=friendRoomSettingsSchema;
 const matchIdSchema = z.string().uuid();
 const matchEventSchema = z.object({ matchId: matchIdSchema }).strict();
+const powerCardSchema = z.enum(["freeze", "time", "hint"]);
+const usePowerSchema = z.object({
+  matchId: matchIdSchema,
+  card: powerCardSchema,
+  category: z.enum(GAME_CATEGORIES).optional(),
+}).strict();
 const submitSchema = z.object({
   matchId: matchIdSchema,
   answers: z.record(z.string().max(80)),
@@ -81,6 +87,7 @@ type PlayerSlot = {
 };
 type QueueEntry = { player: PlayerSlot; queuedAt: number; timeout: ReturnType<typeof setTimeout> };
 type MatchPhase = "waiting" | "match_found" | "countdown" | "playing" | "results" | "finished" | "settling";
+type PowerCard = z.infer<typeof powerCardSchema>;
 type FinalMatchPlayer = {
   playerId: string;
   name: string;
@@ -102,6 +109,9 @@ type MatchState = {
   round: number;
   letter: string;
   deadline: number;
+  playerDeadlines: Map<string, number>;
+  frozenUntil: Map<string, number>;
+  roundPowerUses: Map<string, Set<PowerCard>>;
   answers: Map<string, OnlinePlayerAnswer>;
   roundResults: { round: number; letter: string; results: ReturnType<typeof scoreOnlineRound> }[];
   timer: ReturnType<typeof setTimeout> | null;
@@ -167,7 +177,7 @@ function getPlayer(match: MatchState, playerId: string): PlayerSlot | undefined 
   return match.players.find((player) => player.id === playerId);
 }
 
-function snapshot(match: MatchState) {
+function snapshot(match: MatchState, viewerId?: string) {
   return {
     matchId: match.id,
     mode: match.mode,
@@ -180,7 +190,7 @@ function snapshot(match: MatchState) {
     round: match.round,
     totalRounds: match.settings.rounds,
     letter: match.letter,
-    deadline: match.deadline,
+    deadline: viewerId ? (match.playerDeadlines.get(viewerId) ?? match.deadline) : match.deadline,
     teams:roomTeamScores(match.players,match.settings.teamMode),
     messages:match.messages,
     players: match.players.map((player) => ({
@@ -195,6 +205,15 @@ function snapshot(match: MatchState) {
       score: player.score,
     })),
   };
+}
+
+function emitToPlayer(io: SocketServer, playerId: string, event: string, payload: unknown): void {
+  for (const socketId of socketsByPlayer.get(playerId) ?? []) io.to(socketId).emit(event, payload);
+}
+
+function rescheduleRoundFinish(io: SocketServer, match: MatchState): void {
+  if (match.timer) clearTimeout(match.timer);
+  match.timer = setTimeout(() => { void finishRound(io, match); }, Math.max(0, match.deadline - Date.now()));
 }
 
 function makeBotAnswers(letter: string): OnlinePlayerAnswer {
@@ -289,6 +308,9 @@ function makeMatch(mode: OnlineMode, host: PlayerSlot, settings: OnlineRoomSetti
     round: 0,
     letter: "",
     deadline: 0,
+    playerDeadlines: new Map(),
+    frozenUntil: new Map(),
+    roundPowerUses: new Map(),
     answers: new Map(),
     roundResults: [],
     timer: null,
@@ -516,10 +538,12 @@ function beginRound(io: SocketServer, match: MatchState): void {
   match.round += 1;
   match.letter = getRandomLetter();
   match.answers.clear();
+  match.playerDeadlines.clear();
+  match.frozenUntil.clear();
+  match.roundPowerUses.clear();
   match.deadline = Date.now() + match.settings.secondsPerRound * 1000;
-  match.timer = setTimeout(() => {
-    void finishRound(io, match);
-  }, match.settings.secondsPerRound * 1000);
+  for (const player of match.players) match.playerDeadlines.set(player.id, match.deadline);
+  rescheduleRoundFinish(io, match);
   io.to(match.id).emit("match:round", {
     ...snapshot(match),
     deadline: match.deadline,
@@ -528,9 +552,14 @@ function beginRound(io: SocketServer, match: MatchState): void {
   const bots = match.players.filter((player) => player.isBot);
   if (bots.length > 0) {
     const delay = 4_000 + (randomBytes(4).readUInt32BE(0) % 12_000);
-    match.botAnswerTimer = setTimeout(() => {
+    const answerBots = () => {
       match.botAnswerTimer = null;
       if (match.phase !== "playing") return;
+      const nextUnfreeze = Math.max(0, ...bots.map((bot) => match.frozenUntil.get(bot.id) ?? 0));
+      if (nextUnfreeze > Date.now()) {
+        match.botAnswerTimer = setTimeout(answerBots, nextUnfreeze - Date.now());
+        return;
+      }
       for(const bot of bots){
         if(match.answers.has(bot.id))continue;
         match.answers.set(bot.id, makeBotAnswers(match.letter));
@@ -539,7 +568,8 @@ function beginRound(io: SocketServer, match: MatchState): void {
       if (match.players.filter((player) => !player.abandoned).every((player) => match.answers.has(player.id))) {
         void finishRound(io, match);
       }
-    }, delay);
+    };
+    match.botAnswerTimer = setTimeout(answerBots, delay);
   }
 }
 
@@ -915,9 +945,16 @@ export async function registerOnlineMultiplayer(app: Express, httpServer: HttpSe
         player.disconnectTimer = null;
         attachPlayer(io, existingMatch, player, socket);
         socket.emit("match:restored", {
-          ...snapshot(existingMatch),
+          ...snapshot(existingMatch, playerId),
           roundResults: existingMatch.roundResults.at(-1) ?? null,
         });
+        if (existingMatch.phase === "playing") {
+          socket.emit("match:power-state", {
+            matchId: existingMatch.id,
+            deadline: existingMatch.playerDeadlines.get(playerId) ?? existingMatch.deadline,
+            frozenUntil: existingMatch.frozenUntil.get(playerId) ?? 0,
+          });
+        }
         if (existingMatch.phase === "finished" && existingMatch.finalResults) {
           const publicPlayers = existingMatch.finalResults.map(({ walletBalance: _walletBalance, ...result }) => result);
           socket.emit("match:finished", {
@@ -1199,6 +1236,9 @@ export async function registerOnlineMultiplayer(app: Express, httpServer: HttpSe
       match.round = 0;
       match.letter = "";
       match.deadline = 0;
+      match.playerDeadlines.clear();
+      match.frozenUntil.clear();
+      match.roundPowerUses.clear();
       match.answers.clear();
       match.roundResults = [];
       match.messages=[];
@@ -1232,9 +1272,14 @@ export async function registerOnlineMultiplayer(app: Express, httpServer: HttpSe
         emitError(socket, "match_not_playing");
         return;
       }
-      if (Date.now() >= match.deadline) {
+      const personalDeadline = match.playerDeadlines.get(playerId) ?? match.deadline;
+      if (Date.now() >= personalDeadline) {
         void finishRound(io, match);
         emitError(socket, "round_expired");
+        return;
+      }
+      if ((match.frozenUntil.get(playerId) ?? 0) > Date.now()) {
+        emitError(socket, "player_frozen");
         return;
       }
       if (match.answers.has(playerId)) {
@@ -1251,6 +1296,76 @@ export async function registerOnlineMultiplayer(app: Express, httpServer: HttpSe
       if (match.players.every((player) => match.answers.has(player.id))) {
         void finishRound(io, match);
       }
+    });
+
+    socket.on("match:use-power", (payload: unknown) => {
+      if (!eventAllowed("match:use-power", 8, 60_000)) return;
+      const data = parsePayload(usePowerSchema, payload);
+      if (!data) return;
+      const match = matchesById.get(data.matchId);
+      const player = match && getPlayer(match, playerId);
+      const reject = (error: string) => emitToPlayer(io, playerId, "match:power-feedback", { ok: false, card: data.card, error });
+      if (!match || match.phase !== "playing" || !player || player.abandoned) return reject("match_not_playing");
+      if (match.answers.has(playerId) || Date.now() >= (match.playerDeadlines.get(playerId) ?? match.deadline)) return reject("round_expired");
+      if ((match.frozenUntil.get(playerId) ?? 0) > Date.now()) return reject("player_frozen");
+
+      const used = match.roundPowerUses.get(playerId) ?? new Set<PowerCard>();
+      if (used.has(data.card)) return reject("power_already_used");
+
+      let targets: PlayerSlot[] = [];
+      let hint: { category: typeof GAME_CATEGORIES[number]; answer: string } | undefined;
+      if (data.card === "freeze") {
+        targets = match.players.filter((candidate) => {
+          if (candidate.id === playerId || candidate.abandoned || match.answers.has(candidate.id)) return false;
+          return match.settings.teamMode !== "duo" || !player.teamId || !candidate.teamId || candidate.teamId !== player.teamId;
+        });
+        if (!targets.length) return reject("no_power_target");
+      }
+      if (data.card === "hint") {
+        const candidates = data.category ? [data.category] : GAME_CATEGORIES;
+        for (const category of candidates) {
+          const wordCategory = CATEGORY_MAP[category];
+          if (!wordCategory) continue;
+          const words = getWordsForLetter(wordCategory, match.letter);
+          if (words.length) {
+            hint = { category, answer: words[randomBytes(4).readUInt32BE(0) % words.length] };
+            break;
+          }
+        }
+        if (!hint) return reject("hint_unavailable");
+      }
+
+      used.add(data.card);
+      match.roundPowerUses.set(playerId, used);
+      io.to(match.id).emit("match:power-used", { matchId: match.id, playerId, card: data.card });
+
+      if (data.card === "time") {
+        const deadline = (match.playerDeadlines.get(playerId) ?? match.deadline) + 10_000;
+        match.playerDeadlines.set(playerId, deadline);
+        match.deadline = Math.max(match.deadline, deadline);
+        rescheduleRoundFinish(io, match);
+        emitToPlayer(io, playerId, "match:power-effect", { matchId: match.id, card: "time", deadline });
+        return emitToPlayer(io, playerId, "match:power-feedback", { ok: true, card: data.card, seconds: 10 });
+      }
+
+      if (data.card === "freeze") {
+        const durationMs = 5_000;
+        const effects = targets.map((target) => {
+          const now = Date.now();
+          const frozenUntil = Math.max(now, match.frozenUntil.get(target.id) ?? 0) + durationMs;
+          const deadline = (match.playerDeadlines.get(target.id) ?? match.deadline) + durationMs;
+          match.frozenUntil.set(target.id, frozenUntil);
+          match.playerDeadlines.set(target.id, deadline);
+          emitToPlayer(io, target.id, "match:power-effect", { matchId: match.id, card: "freeze", frozenUntil, deadline, by: playerId });
+          return target.name;
+        });
+        match.deadline = Math.max(match.deadline, ...targets.map((target) => match.playerDeadlines.get(target.id) ?? match.deadline));
+        rescheduleRoundFinish(io, match);
+        return emitToPlayer(io, playerId, "match:power-feedback", { ok: true, card: data.card, targets: effects.length });
+      }
+
+      emitToPlayer(io, playerId, "match:power-effect", { matchId: match.id, card: "hint", ...hint });
+      emitToPlayer(io, playerId, "match:power-feedback", { ok: true, card: data.card });
     });
 
     socket.on("match:forfeit", (payload: unknown) => {
